@@ -19,7 +19,6 @@
 #include "imu.h"
 #include "led.h"
 #include "mic.h"
-#include "speaker.h"
 #include "transport.h"
 #include "wdog_facade.h"
 #include "wdog_supervisor_zephyr.h"

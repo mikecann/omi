@@ -22,7 +22,6 @@
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/ring_buffer.h>
 
-#include "accel.h"
 #include "battery_guard.h"
 #include "boot_identity.h"
 #include "button.h"
@@ -1901,41 +1900,6 @@ static void write_to_storage(uint32_t session, uint16_t boundary)
 #endif
 }
 #endif
-
-#define MAX_FILES 10
-#define MAX_AUDIO_FILE_SIZE 300000
-
-void test_pusher(void)
-{
-    uint32_t runs_count = 0;
-    while (1) {
-        k_sleep(K_MSEC(1));
-        struct bt_conn *conn = current_connection;
-        if (conn) {
-            conn = bt_conn_ref(conn);
-        }
-        bool valid = true;
-        if (current_mtu < MINIMAL_PACKET_SIZE) {
-            valid = false;
-        } else if (!conn) {
-            valid = false;
-        } else if (runs_count % 100 == 0) {
-            valid = bt_gatt_is_subscribed(conn, &audio_service.attrs[1], BT_GATT_CCC_NOTIFY); // Check if subscribed
-        }
-        if (valid) {
-            // Expected 100 packages per seconds
-            bool sent = push_to_gatt(conn);
-            if (!sent) {
-                // k_sleep(K_MSEC(50));
-            }
-        }
-        if (conn) {
-            bt_conn_unref(conn);
-        }
-        runs_count++;
-        k_yield();
-    }
-}
 
 #define STORAGE_PACK_IDLE_FLUSH_MS 1000
 

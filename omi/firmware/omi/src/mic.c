@@ -188,6 +188,25 @@ static void mic_thread_function(void *p1, void *p2, void *p3)
             continue;
         }
 
+        /* True hardware mute (Earshot fork): stop PDM + Opus capture while
+         * captureMute (19B10015) is active instead of encoding 50 fps to drop. */
+        if (app_settings_get_muted() != 0) {
+            (void) dmic_trigger(dmic_dev, DMIC_TRIGGER_STOP);
+            while (mic_running && app_settings_get_muted() != 0 && !atomic_get(&mic_stop_req)) {
+                k_msleep(250);
+            }
+            if (atomic_get(&mic_stop_req)) {
+                mic_running = false;
+                atomic_clear(&mic_stop_req);
+                k_sem_give(&mic_stopped_sem);
+                continue;
+            }
+            if (mic_running) {
+                (void) dmic_trigger(dmic_dev, DMIC_TRIGGER_START);
+            }
+            continue;
+        }
+
         void *buffer = NULL;
         uint32_t size = 0;
         int ret = dmic_read(dmic_dev, 0, &buffer, &size, READ_TIMEOUT);

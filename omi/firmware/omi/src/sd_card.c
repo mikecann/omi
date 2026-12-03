@@ -268,10 +268,6 @@ static uint32_t write_drop_packets;
 static uint32_t write_drop_bytes;
 static int64_t last_write_blocked_log_ms;
 
-static char compat_current_name[MAX_FILENAME_LEN];
-static char compat_saved_name[MAX_FILENAME_LEN];
-static uint32_t compat_saved_offset;
-
 static void sd_worker_thread(void);
 static void sd_set_io_low_power(bool enable);
 static int flush_current_batch(bool sync_media);
@@ -293,15 +289,6 @@ static bool pm_action_is_ok(int ret)
     return (ret == 0 || ret == -EALREADY || pm_action_is_unsupported(ret));
 }
 
-static void format_timestamp_name(uint32_t timestamp, char *buf, size_t buf_size)
-{
-    if (!buf || buf_size == 0U) {
-        return;
-    }
-
-    snprintk(buf, buf_size, "%08X.txt", timestamp);
-}
-
 static uint64_t ring_used_packets(void)
 {
     uint64_t committed = ring_state.write_seq - ring_state.read_seq;
@@ -317,7 +304,7 @@ static uint64_t ring_used_packets(void)
     return committed + (current_batch_base_seq + current_batch_packets - ring_state.write_seq);
 }
 
-static uint64_t ring_used_bytes(void)
+static uint64_t __attribute__((unused)) ring_used_bytes(void)
 {
     return ring_used_packets() * RAW_AUDIO_PACKET_BYTES;
 }
@@ -494,9 +481,6 @@ static void publish_committed_state(const sd_ring_info_t *state, uint64_t data_i
     ring_data_id = data_id;
 
     if (is_clear) {
-        compat_current_name[0] = '\0';
-        compat_saved_name[0] = '\0';
-        compat_saved_offset = 0;
         invalidate_read_batch_cache();
         omi_live_mark_reset(&live_mark_state);
         start_empty_batch(0);
@@ -1254,7 +1238,6 @@ static void process_write_data_req(const sd_req_t *req)
         batch_sole_copy_since_ms = now_ms;
     }
     current_batch_dirty = true;
-    format_timestamp_name(timestamp, compat_current_name, sizeof(compat_current_name));
 
     /* Only flush when the batch is full; flushing partial batches under high
      * queue depth inverted backpressure (36x write amplification). */
@@ -1590,24 +1573,6 @@ static int sd_boot_mount(void)
         int64_t wait = sd_mount_retry_at_ms - k_uptime_get();
         k_msleep(wait > 0 ? (int32_t) wait : 1);
     }
-}
-
-static int get_packet_name_for_seq(uint64_t seq, char *buf, size_t buf_size)
-{
-    if (!buf || buf_size == 0U) {
-        return -EINVAL;
-    }
-
-    uint8_t packet[RAW_AUDIO_PACKET_BYTES];
-    uint32_t bytes_read = 0;
-    uint32_t packets_read = 0;
-    int ret = sd_ring_read(seq, packet, sizeof(packet), &bytes_read, &packets_read);
-    if (ret < 0 || packets_read == 0U) {
-        return (ret < 0) ? ret : -ENOENT;
-    }
-
-    format_timestamp_name(sys_get_be32(packet), buf, buf_size);
-    return 0;
 }
 
 void sd_worker_thread(void)
@@ -2368,211 +2333,6 @@ int sd_ring_clear(void)
     int res = resp.res;
     resp_release_ref(&resp.refcnt, resp.busy_flag);
     return res;
-}
-
-int sd_flush_current_file(void)
-{
-    static struct status_resp resp;
-    static atomic_t flush_in_flight = ATOMIC_INIT(0);
-
-    if (!atomic_cas(&flush_in_flight, 0, 1)) {
-        return -EBUSY;
-    }
-
-    k_sem_init(&resp.sem, 0, 1);
-    resp.busy_flag = &flush_in_flight;
-    atomic_set(&resp.refcnt, 2);
-    atomic_set(&resp.timed_out, 0);
-
-    sd_req_t req = {0};
-    req.type = REQ_FLUSH;
-    req.u.status.resp = &resp;
-
-    int ret = k_msgq_put(&sd_prio_msgq, &req, K_MSEC(500));
-    if (ret != 0) {
-        resp.busy_flag = NULL;
-        atomic_clear(&flush_in_flight);
-        return ret;
-    }
-
-    ret = wait_for_sd_worker_response(&resp.sem, 30000, "sd_flush_current_file");
-    if (ret < 0) {
-        atomic_set(&resp.timed_out, 1);
-        resp_release_ref(&resp.refcnt, resp.busy_flag);
-        return ret;
-    }
-
-    int res = resp.res;
-    resp_release_ref(&resp.refcnt, resp.busy_flag);
-    return res;
-}
-
-uint32_t get_file_size(void)
-{
-    uint64_t used = ring_used_bytes();
-    return (used > UINT32_MAX) ? UINT32_MAX : (uint32_t) used;
-}
-
-int get_current_filename(char *buf, size_t buf_size)
-{
-    if (!buf || buf_size < MAX_FILENAME_LEN) {
-        return -EINVAL;
-    }
-
-    strncpy(buf, compat_current_name, buf_size - 1);
-    buf[buf_size - 1] = '\0';
-    return 0;
-}
-
-int clear_audio_directory(void)
-{
-    return sd_ring_clear();
-}
-
-int save_offset(const char *filename, uint32_t offset)
-{
-    if (filename) {
-        strncpy(compat_saved_name, filename, sizeof(compat_saved_name) - 1);
-        compat_saved_name[sizeof(compat_saved_name) - 1] = '\0';
-    } else {
-        compat_saved_name[0] = '\0';
-    }
-    compat_saved_offset = offset;
-    return 0;
-}
-
-int get_offset(char *filename, uint32_t *offset)
-{
-    if (!filename || !offset) {
-        return -EINVAL;
-    }
-
-    strncpy(filename, compat_saved_name, MAX_FILENAME_LEN - 1);
-    filename[MAX_FILENAME_LEN - 1] = '\0';
-    *offset = compat_saved_offset;
-    return 0;
-}
-
-int create_new_audio_file(void)
-{
-    return sd_flush_current_file();
-}
-
-int get_audio_file_stats(uint32_t *file_count, uint64_t *total_size)
-{
-    if (!file_count || !total_size) {
-        return -EINVAL;
-    }
-
-    sd_ring_info_t info;
-    int ret = sd_ring_get_info(&info);
-    if (ret < 0) {
-        return ret;
-    }
-
-    *file_count = (info.write_seq > info.read_seq) ? 1U : 0U;
-    *total_size = (info.write_seq - info.read_seq) * RAW_AUDIO_PACKET_BYTES;
-    return 0;
-}
-
-int get_audio_file_list(char filenames[][MAX_FILENAME_LEN], int max_files, int *count)
-{
-    return get_audio_file_list_with_sizes(filenames, NULL, max_files, count);
-}
-
-int get_audio_file_list_with_sizes(char filenames[][MAX_FILENAME_LEN], uint32_t *sizes, int max_files, int *count)
-{
-    if (!filenames || !count || max_files <= 0) {
-        return -EINVAL;
-    }
-
-    for (int attempt = 0; attempt < 3; attempt++) {
-        sd_ring_info_t info;
-        int ret = sd_ring_get_info(&info);
-        if (ret < 0) {
-            return ret;
-        }
-
-        if (info.read_seq == info.write_seq) {
-            *count = 0;
-            return 0;
-        }
-
-        ret = get_packet_name_for_seq(info.read_seq, filenames[0], MAX_FILENAME_LEN);
-        if (ret == -ERANGE) {
-            continue;
-        }
-        if (ret < 0) {
-            return ret;
-        }
-
-        if (sizes) {
-            uint64_t used = (info.write_seq - info.read_seq) * RAW_AUDIO_PACKET_BYTES;
-            sizes[0] = (used > UINT32_MAX) ? UINT32_MAX : (uint32_t) used;
-        }
-
-        *count = 1;
-        return 0;
-    }
-
-    return -EAGAIN;
-}
-
-int delete_audio_file(const char *filename)
-{
-    ARG_UNUSED(filename);
-    return sd_ring_clear();
-}
-
-int read_audio_data(const char *filename, uint8_t *buf, int amount, int offset)
-{
-    ARG_UNUSED(filename);
-
-    if (!buf || amount <= 0 || offset < 0) {
-        return -EINVAL;
-    }
-
-    int flush_ret = sd_flush_current_file();
-    if (flush_ret < 0) {
-        return flush_ret;
-    }
-
-    sd_ring_info_t info;
-    int ret = sd_ring_get_info(&info);
-    if (ret < 0) {
-        return ret;
-    }
-
-    uint64_t stream_bytes = (info.write_seq - info.read_seq) * RAW_AUDIO_PACKET_BYTES;
-    if ((uint64_t) offset >= stream_bytes) {
-        return 0;
-    }
-
-    static uint8_t compat_buffer[RAW_AUDIO_PACKET_BYTES * 8U];
-    uint64_t seq = info.read_seq + ((uint32_t) offset / RAW_AUDIO_PACKET_BYTES);
-    uint32_t inner_offset = (uint32_t) offset % RAW_AUDIO_PACKET_BYTES;
-    int total_read = 0;
-
-    while (total_read < amount && seq < info.write_seq) {
-        uint32_t bytes_read = 0;
-        uint32_t packets_read = 0;
-        ret = sd_ring_read(seq, compat_buffer, sizeof(compat_buffer), &bytes_read, &packets_read);
-        if (ret < 0) {
-            return (total_read > 0) ? total_read : ret;
-        }
-        if (bytes_read <= inner_offset || packets_read == 0U) {
-            break;
-        }
-
-        uint32_t available = bytes_read - inner_offset;
-        uint32_t copy_bytes = MIN((uint32_t) (amount - total_read), available);
-        memcpy(buf + total_read, compat_buffer + inner_offset, copy_bytes);
-        total_read += (int) copy_bytes;
-        seq += packets_read;
-        inner_offset = 0;
-    }
-
-    return total_read;
 }
 
 #endif

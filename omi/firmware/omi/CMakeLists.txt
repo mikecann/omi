@@ -53,9 +53,12 @@ file(GLOB core_sources
     src/lib/core/battery_guard.c
     src/lib/core/button.c
     src/lib/core/capture_mute.c
-    src/lib/core/monitor.c
     src/lib/core/unit_id.c
 )
+
+if(CONFIG_OMI_ENABLE_MONITOR)
+    list(APPEND core_sources src/lib/core/monitor.c)
+endif()
 
 if(CONFIG_OMI_ENABLE_OFFLINE_STORAGE)
     list(APPEND core_sources src/lib/core/storage.c)
