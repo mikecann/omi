@@ -79,6 +79,133 @@ static void test_link_tx_fsm(void)
     assert(!omi_link_tx_fsm_on_disconnected(&fsm));
     assert(fsm.state == OMI_LINK_STOPPED);
     assert(!omi_link_tx_fsm_on_connected(&fsm, 0, NULL));
+
+    /* Live audio permit reservation + active-streaming sync cap:
+     * When mic is quiet, sync caps at (capacity - live_reserved) = 5 (leaving 3 for live).
+     * While live audio is actively flowing, sync_in_flight caps at sync_active_max = 2
+     * independently of live's own in-flight packets (as long as total < 5). */
+    omi_link_tx_fsm_init(&fsm, omi_link_tx_compute_capacity(20, 10, 2));
+    omi_link_tx_set_live_reserved(&fsm, 3);
+    omi_link_tx_set_sync_active_max(&fsm, 2);
+    assert(omi_link_tx_sync_limit(&fsm) == 5);
+    assert(omi_link_tx_sync_limit_for(&fsm, false) == 5);
+    assert(omi_link_tx_sync_limit_for(&fsm, true) == 2);
+    assert(omi_link_tx_fsm_on_adv_started(&fsm));
+    uint32_t gen3 = 0;
+    assert(omi_link_tx_fsm_on_connected(&fsm, 0, &gen3));
+
+    /* Live holds 2 in-flight packets (common on 30 ms BLE interval with 20 ms frames):
+     * sync must STILL be able to acquire 2 sync-owned packets (total = 4 < 5), then stop! */
+    uint32_t live_toks[4];
+    uint32_t sync_toks[5];
+    assert(omi_link_tx_try_acquire_for(&fsm, OMI_LINK_TX_LIVE, &live_toks[0]) == 0);
+    assert(omi_link_tx_try_acquire_for(&fsm, OMI_LINK_TX_LIVE, &live_toks[1]) == 0);
+    assert(fsm.tx_in_flight == 2 && fsm.sync_in_flight == 0);
+    assert(omi_link_tx_can_acquire_sync_for(&fsm, true));
+    assert(omi_link_tx_try_acquire_sync(&fsm, true, &sync_toks[0]) == 0);
+    assert(omi_link_tx_try_acquire_sync(&fsm, true, &sync_toks[1]) == 0);
+    assert(fsm.tx_in_flight == 4 && fsm.sync_in_flight == 2);
+    assert(!omi_link_tx_can_acquire_sync_for(&fsm, true));
+    assert(omi_link_tx_try_acquire_sync(&fsm, true, NULL) == -EAGAIN);
+    /* Releasing a live permit must NOT decrement sync_in_flight (sync still at cap 2). */
+    assert(omi_link_tx_release_for(&fsm, OMI_LINK_TX_LIVE, live_toks[0]));
+    assert(fsm.tx_in_flight == 3 && fsm.sync_in_flight == 2);
+    assert(!omi_link_tx_can_acquire_sync_for(&fsm, true));
+    /* Releasing a sync permit opens 1 active-sync slot again. */
+    assert(omi_link_tx_release_for(&fsm, OMI_LINK_TX_SYNC, sync_toks[0]));
+    assert(fsm.tx_in_flight == 2 && fsm.sync_in_flight == 1);
+    assert(omi_link_tx_can_acquire_sync_for(&fsm, true));
+    /* Clean up remaining in-flight tokens before testing quiet-mic cap. */
+    assert(omi_link_tx_release_for(&fsm, OMI_LINK_TX_LIVE, live_toks[1]));
+    assert(omi_link_tx_release_for(&fsm, OMI_LINK_TX_SYNC, sync_toks[1]));
+    assert(fsm.tx_in_flight == 0 && fsm.sync_in_flight == 0);
+
+    /* When mic is quiet, sync can take up to 5 permits while leaving 3 free for live. */
+    for (int i = 0; i < 5; i++) {
+        assert(omi_link_tx_can_acquire_sync(&fsm));
+        assert(omi_link_tx_try_acquire_sync(&fsm, false, &sync_toks[i]) == 0);
+    }
+    assert(!omi_link_tx_can_acquire_sync(&fsm));
+    assert(omi_link_tx_try_acquire_sync(&fsm, false, NULL) == -EAGAIN);
+    for (int i = 0; i < 3; i++) {
+        assert(omi_link_tx_try_acquire_for(&fsm, OMI_LINK_TX_LIVE, &live_toks[i]) == 0);
+    }
+    assert(omi_link_tx_try_acquire_for(&fsm, OMI_LINK_TX_LIVE, NULL) == -EAGAIN);
+    assert(omi_link_tx_release_for(&fsm, OMI_LINK_TX_LIVE, live_toks[0]));
+    assert(omi_link_tx_release_for(&fsm, OMI_LINK_TX_LIVE, live_toks[1]));
+    assert(omi_link_tx_release_for(&fsm, OMI_LINK_TX_LIVE, live_toks[2]));
+    assert(!omi_link_tx_can_acquire_sync(&fsm)); /* still 5 in flight */
+    assert(omi_link_tx_release_for(&fsm, OMI_LINK_TX_SYNC, sync_toks[0]));
+    assert(omi_link_tx_can_acquire_sync(&fsm)); /* 4 < 5: sync can proceed */
+
+    /* Clamping: live_reserved never leaves sync with 0 permits when capacity >= 2. */
+    omi_link_tx_set_live_reserved(&fsm, 20);
+    assert(omi_link_tx_sync_limit(&fsm) == 1);
+    assert(omi_link_tx_sync_limit_for(&fsm, true) == 1);
+    omi_link_tx_fsm_init(&fsm, 1);
+    omi_link_tx_set_live_reserved(&fsm, 3);
+    assert(omi_link_tx_sync_limit(&fsm) == 1);
+}
+
+static void test_live_spill_fsm(void)
+{
+    struct omi_live_spill_fsm fsm;
+    omi_live_spill_init(&fsm, 2000, 3000);
+    assert(!omi_live_spill_is_active(&fsm));
+    assert(!omi_live_spill_sync_held_off(&fsm, 1000));
+
+    bool exited = false;
+    assert(omi_live_spill_should_send_live(&fsm, 1000, 0, 0, true, &exited));
+    assert(!exited);
+
+    /* A brief live wait holds off sync for sync_holdoff_ms (3000 ms) without entering spill. */
+    omi_live_spill_note_live_wait(&fsm, 1000);
+    assert(!omi_live_spill_is_active(&fsm));
+    assert(omi_live_spill_sync_held_off(&fsm, 3999));
+    assert(!omi_live_spill_sync_held_off(&fsm, 4000));
+
+    /* Without SD available, TX failure must not enter spill, yet STILL sets sync_holdoff_ms
+     * while STREAMING (tests on_tx_failed holdoff independently of ACTIVE). */
+    assert(!omi_live_spill_on_tx_failed(&fsm, 5000, false));
+    assert(!omi_live_spill_is_active(&fsm));
+    assert(omi_live_spill_sync_held_off(&fsm, 7999));
+    assert(!omi_live_spill_sync_held_off(&fsm, 8000));
+
+    /* With SD available, TX failure enters ACTIVE for hold_ms = 2000 ms. */
+    assert(omi_live_spill_on_tx_failed(&fsm, 10000, true));
+    assert(omi_live_spill_is_active(&fsm));
+    assert(fsm.sync_holdoff_until_ms == 13000);
+
+    /* Before hold_ms elapses, stay in spill even if BLE looks drained. */
+    assert(!omi_live_spill_should_send_live(&fsm, 11999, 0, 0, true, &exited));
+    assert(!exited);
+    assert(omi_live_spill_is_active(&fsm));
+
+    /* After hold_ms, stay in spill while tx_in_flight > 0 or queued >= 4 (boundary test). */
+    assert(!omi_live_spill_should_send_live(&fsm, 12000, 1, 0, true, &exited));
+    assert(!omi_live_spill_should_send_live(&fsm, 12000, 0, 4, true, &exited));
+    assert(!exited);
+
+    /* At queued == 3 (< 4) with tx drained -> exit cleanly with exited=true and
+     * hold sync off for 3000 ms while STREAMING so recovering BLE isn't flooded. */
+    assert(omi_live_spill_should_send_live(&fsm, 12000, 0, 3, true, &exited));
+    assert(exited);
+    assert(!omi_live_spill_is_active(&fsm));
+    assert(omi_live_spill_sync_held_off(&fsm, 14999));
+    assert(!omi_live_spill_sync_held_off(&fsm, 15000));
+
+    /* If SD disappears mid-spill, exit immediately so audio isn't dropped. */
+    assert(omi_live_spill_on_tx_failed(&fsm, 20000, true));
+    assert(omi_live_spill_is_active(&fsm));
+    assert(omi_live_spill_should_send_live(&fsm, 20100, 4, 10, false, &exited));
+    assert(exited);
+    assert(!omi_live_spill_is_active(&fsm));
+
+    /* Reset clears active state and holdoff (disconnect / mute / unsubscribed). */
+    assert(omi_live_spill_on_tx_failed(&fsm, 25000, true));
+    omi_live_spill_reset(&fsm);
+    assert(!omi_live_spill_is_active(&fsm));
+    assert(!omi_live_spill_sync_held_off(&fsm, 25000));
 }
 
 static void test_sd_power_fsm(void)
@@ -285,10 +412,11 @@ static void test_watchdog_supervisor(void)
 int main(void)
 {
     test_link_tx_fsm();
+    test_live_spill_fsm();
     test_sd_power_fsm();
     test_mic_aad_fsm();
     test_button_fsm();
     test_watchdog_supervisor();
-    puts("state machines: link_tx, sd_power, mic_aad, button, watchdog_supervisor passed");
+    puts("state machines: link_tx, live_spill, sd_power, mic_aad, button, watchdog_supervisor passed");
     return 0;
 }

@@ -59,7 +59,10 @@ bool transport_audio_streaming(struct bt_conn *conn);
 int transport_bulk_tx_acquire(k_timeout_t timeout);
 void transport_bulk_tx_release(void);
 int transport_bulk_tx_acquire_gen(k_timeout_t timeout, uint32_t *out_gen);
+int transport_sync_tx_acquire_gen(k_timeout_t timeout, uint32_t *out_gen);
 void transport_bulk_tx_release_gen(uint32_t token_gen);
+void transport_sync_tx_release_gen(uint32_t token_gen);
+bool transport_live_audio_congested(void);
 
 /**
  * @brief Queue orderly shutdown on the dedicated power_off_thread (never blocks

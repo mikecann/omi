@@ -129,6 +129,9 @@ struct bt_conn *get_current_connection_ref(void)
 {
     return z_conn ? bt_conn_ref(z_conn) : NULL;
 }
+static bool z_live_congested;
+static int z_sync_acquire_err;
+
 int transport_bulk_tx_acquire(k_timeout_t timeout)
 {
     return 0;
@@ -142,9 +145,31 @@ int transport_bulk_tx_acquire_gen(k_timeout_t timeout, uint32_t *out_gen)
     }
     return 0;
 }
+int transport_sync_tx_acquire_gen(k_timeout_t timeout, uint32_t *out_gen)
+{
+    (void) timeout;
+    if (z_live_congested) {
+        return -EAGAIN;
+    }
+    if (z_sync_acquire_err != 0) {
+        return z_sync_acquire_err;
+    }
+    if (out_gen) {
+        *out_gen = 1U;
+    }
+    return 0;
+}
 void transport_bulk_tx_release_gen(uint32_t token_gen)
 {
     (void) token_gen;
+}
+void transport_sync_tx_release_gen(uint32_t token_gen)
+{
+    (void) token_gen;
+}
+bool transport_live_audio_congested(void)
+{
+    return z_live_congested;
 }
 
 static sd_ring_info_t z_sd;
@@ -579,6 +604,37 @@ static void test_idle_worker_waits_for_wake(void)
     CHECK(info_requested == 0);
     printf("idle_wait ok\n");
 }
+
+static void test_sync_yields_to_live_audio_congestion(void)
+{
+    z_reset_all();
+    z_live_congested = false;
+    z_sync_acquire_err = 0;
+    z_connect(&z_conn_b);
+    z_run(1);
+
+    /* Start a read of 2 records while live audio is congested: storage_notify_data
+     * must return -ENOMEM so sync backs off instead of starving live audio or failing. */
+    z_live_congested = true;
+    uint8_t rd[13] = {0x11};
+    sys_put_be64(0, rd + 1);
+    sys_put_be32(2, rd + 9);
+    z_send_cmd(&z_conn_b, rd, sizeof(rd));
+    int rc = storage_notify_data(&z_conn_b, rd, 4);
+    CHECK(rc == -ENOMEM);
+
+    /* Even if congestion clears, a full sync permit pool (-EAGAIN) maps to -ENOMEM. */
+    z_live_congested = false;
+    z_sync_acquire_err = -EAGAIN;
+    CHECK(storage_notify_data(&z_conn_b, rd, 4) == -ENOMEM);
+
+    /* Once permits and live audio are clear, the queued transfer completes cleanly. */
+    z_sync_acquire_err = 0;
+    z_run(20);
+    CHECK(z_find_notify(0x03, &z_conn_b, 0) >= 0);
+    CHECK(z_find_notify(0x04, &z_conn_b, 0) >= 0);
+    printf("sync_yield ok\n");
+}
 #endif
 
 int main(void)
@@ -594,6 +650,7 @@ int main(void)
     test_status_polls_during_stalled_drain();
 #ifndef OMI_CV1_BASELINE_STORAGE_SOURCE
     test_idle_worker_waits_for_wake();
+    test_sync_yields_to_live_audio_congestion();
 #endif
     printf("storage harness: %d failures\n", failures);
     return failures ? 1 : 0;

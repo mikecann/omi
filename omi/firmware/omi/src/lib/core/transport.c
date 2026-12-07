@@ -1135,16 +1135,32 @@ void broadcast_battery_level(struct k_work *work_item)
 // Number of BLE TX slots reserved for non-audio notifications (battery, status, diagnostics).
 // Audio and storage sync are throttled so these ACL TX buffers stay free.
 #define AUDIO_TX_RESERVED_SLOTS 2
+// Permits reserved exclusively for live audio (sync uses at most 5/8 even when
+// mic is quiet, so speech waking from AAD sleep immediately has 3 permits free).
+#define LIVE_AUDIO_RESERVED_SLOTS 3
+// Max concurrent sync-owned packets while live speech is actively flowing
+// (tracks sync_in_flight separately from live packets so live bursts never lock sync out).
+#define LIVE_SYNC_ACTIVE_MAX 2
+#define LIVE_AUDIO_ACTIVE_WINDOW_MS 500
+#define LIVE_TX_CONGESTION_FRAMES 4
+#define LIVE_TX_SPILL_HIGH_WATER_FRAMES 24
+#define LIVE_SPILL_HOLD_MS 2000U
+#define LIVE_SYNC_HOLDOFF_MS 3000U
 
 static struct omi_link_tx_fsm link_tx_fsm;
+static struct omi_live_spill_fsm live_spill_fsm;
+static int64_t last_live_frame_ms;
 static struct k_spinlock link_tx_lock;
 static K_SEM_DEFINE(audio_tx_wake_sem, 0, 1);
+static K_SEM_DEFINE(sync_tx_wake_sem, 0, 1);
+static atomic_t live_tx_waiters = ATOMIC_INIT(0);
 
 static void link_tx_wake_all(void)
 {
     /* k_sem_reset() wakes every pending thread with -EAGAIN without losing
      * wait-queue nodes (unlike k_sem_init(), which orphans waiters). */
     k_sem_reset(&audio_tx_wake_sem);
+    k_sem_reset(&sync_tx_wake_sem);
 }
 
 /* CONFIG_BT_MAX_CONN=1: a link we decline to track must be torn down, or it
@@ -1343,6 +1359,8 @@ static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
     {
         k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
         (void) omi_link_tx_fsm_on_disconnected(&link_tx_fsm);
+        omi_live_spill_reset(&live_spill_fsm);
+        last_live_frame_ms = 0;
         k_spin_unlock(&link_tx_lock, key);
     }
     link_tx_wake_all();
@@ -1716,6 +1734,11 @@ static bool read_from_tx_queue()
     return true;
 }
 
+static inline uint32_t live_tx_queue_depth(void)
+{
+    return ring_buf_size_get(&ring_buf) / (CODEC_OUTPUT_MAX_BYTES + RING_BUFFER_HEADER_SIZE);
+}
+
 //
 // Pusher
 //
@@ -1728,6 +1751,18 @@ static void on_audio_tx_done(struct bt_conn *conn, void *user_data)
     transport_bulk_tx_release_gen((uint32_t) (uintptr_t) user_data);
 }
 
+bool transport_live_audio_congested(void)
+{
+    if (atomic_get(&live_tx_waiters) > 0 || live_tx_queue_depth() >= LIVE_TX_CONGESTION_FRAMES) {
+        return true;
+    }
+    int64_t now_ms = k_uptime_get();
+    k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
+    bool held_off = omi_live_spill_sync_held_off(&live_spill_fsm, now_ms);
+    k_spin_unlock(&link_tx_lock, key);
+    return held_off;
+}
+
 // Shared TX-slot reservation backed by link_tx_fsm. Caps combined live audio +
 // storage sync in-flight count strictly below MIN(BT_CONN_TX_MAX, BT_BUF_ACL_TX_COUNT)
 // minus AUDIO_TX_RESERVED_SLOTS so control notifications are never starved, and
@@ -1736,14 +1771,72 @@ int transport_bulk_tx_acquire_gen(k_timeout_t timeout, uint32_t *out_gen)
 {
     bool forever = K_TIMEOUT_EQ(timeout, K_FOREVER);
     bool no_wait = K_TIMEOUT_EQ(timeout, K_NO_WAIT);
-    int64_t deadline = (!forever && !no_wait) ? (k_uptime_get() + k_ticks_to_ms_ceil64(timeout.ticks)) : 0;
+    int64_t timeout_ms = (!forever && !no_wait) ? k_ticks_to_ms_ceil64(timeout.ticks) : 0;
+    int64_t deadline = (!forever && !no_wait) ? (k_uptime_get() + timeout_ms) : 0;
 
     for (;;) {
         int res;
         uint32_t gen = 0U;
         {
             k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
-            res = omi_link_tx_try_acquire(&link_tx_fsm, &gen);
+            res = omi_link_tx_try_acquire_for(&link_tx_fsm, OMI_LINK_TX_LIVE, &gen);
+            k_spin_unlock(&link_tx_lock, key);
+        }
+        if (res == 0) {
+            if (out_gen) {
+                *out_gen = gen;
+            }
+            return 0;
+        }
+        if (res != -EAGAIN || no_wait) {
+            return res;
+        }
+        /* Bail early before the 32-frame ring can overflow so pusher spills to SD. */
+        if (live_tx_queue_depth() >= LIVE_TX_SPILL_HIGH_WATER_FRAMES) {
+            return -EAGAIN;
+        }
+
+        int64_t now_ms = k_uptime_get();
+        {
+            k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
+            omi_live_spill_note_live_wait(&live_spill_fsm, now_ms);
+            k_spin_unlock(&link_tx_lock, key);
+        }
+
+        k_timeout_t wait;
+        if (forever) {
+            wait = K_MSEC(50);
+        } else {
+            int64_t rem = deadline - now_ms;
+            if (rem <= 0) {
+                return -EAGAIN;
+            }
+            wait = K_MSEC((rem > 50) ? 50 : (int32_t) rem);
+        }
+        atomic_inc(&live_tx_waiters);
+        (void) k_sem_take(&audio_tx_wake_sem, wait);
+        atomic_dec(&live_tx_waiters);
+    }
+}
+
+int transport_sync_tx_acquire_gen(k_timeout_t timeout, uint32_t *out_gen)
+{
+    bool forever = K_TIMEOUT_EQ(timeout, K_FOREVER);
+    bool no_wait = K_TIMEOUT_EQ(timeout, K_NO_WAIT);
+    int64_t deadline = (!forever && !no_wait) ? (k_uptime_get() + k_ticks_to_ms_ceil64(timeout.ticks)) : 0;
+
+    for (;;) {
+        int res;
+        uint32_t gen = 0U;
+        if (transport_live_audio_congested()) {
+            k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
+            res = omi_link_tx_is_open(&link_tx_fsm) ? -EAGAIN : -ECONNRESET;
+            k_spin_unlock(&link_tx_lock, key);
+        } else {
+            int64_t now_ms = k_uptime_get();
+            k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
+            bool live_active = (last_live_frame_ms > 0) && ((now_ms - last_live_frame_ms) < LIVE_AUDIO_ACTIVE_WINDOW_MS);
+            res = omi_link_tx_try_acquire_sync(&link_tx_fsm, live_active, &gen);
             k_spin_unlock(&link_tx_lock, key);
         }
         if (res == 0) {
@@ -1766,21 +1859,41 @@ int transport_bulk_tx_acquire_gen(k_timeout_t timeout, uint32_t *out_gen)
             }
             wait = K_MSEC((rem > 50) ? 50 : (int32_t) rem);
         }
-        (void) k_sem_take(&audio_tx_wake_sem, wait);
+        (void) k_sem_take(&sync_tx_wake_sem, wait);
+    }
+}
+
+static void transport_tx_release_class_gen(enum omi_link_tx_class tx_class, uint32_t token_gen)
+{
+    bool freed;
+    bool wake_sync = false;
+    int64_t now_ms = k_uptime_get();
+    {
+        k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
+        freed = omi_link_tx_release_for(&link_tx_fsm, tx_class, token_gen);
+        if (freed) {
+            bool live_active = (last_live_frame_ms > 0) && ((now_ms - last_live_frame_ms) < LIVE_AUDIO_ACTIVE_WINDOW_MS);
+            wake_sync = omi_link_tx_can_acquire_sync_for(&link_tx_fsm, live_active) &&
+                        !omi_live_spill_sync_held_off(&live_spill_fsm, now_ms);
+        }
+        k_spin_unlock(&link_tx_lock, key);
+    }
+    if (freed) {
+        k_sem_give(&audio_tx_wake_sem);
+        if (wake_sync && atomic_get(&live_tx_waiters) == 0 && live_tx_queue_depth() < LIVE_TX_CONGESTION_FRAMES) {
+            k_sem_give(&sync_tx_wake_sem);
+        }
     }
 }
 
 void transport_bulk_tx_release_gen(uint32_t token_gen)
 {
-    bool freed;
-    {
-        k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
-        freed = omi_link_tx_release(&link_tx_fsm, token_gen);
-        k_spin_unlock(&link_tx_lock, key);
-    }
-    if (freed) {
-        k_sem_give(&audio_tx_wake_sem);
-    }
+    transport_tx_release_class_gen(OMI_LINK_TX_LIVE, token_gen);
+}
+
+void transport_sync_tx_release_gen(uint32_t token_gen)
+{
+    transport_tx_release_class_gen(OMI_LINK_TX_SYNC, token_gen);
 }
 
 int transport_bulk_tx_acquire(k_timeout_t timeout)
@@ -1830,10 +1943,11 @@ static bool push_to_gatt(struct bt_conn *conn)
         uint32_t packet_size =
             MIN((uint32_t) (mtu - ATT_NOTIFICATION_HEADER_SIZE - NET_BUFFER_HEADER_SIZE), tx_buffer_size - offset);
 
-        // Wait for a bulk TX permit; returns -ECONNRESET immediately if the
-        // link drops so pusher never hangs holding a bt_conn reference.
+        // Wait briefly for a live TX permit; bounded timeout (and high-water
+        // bailout) absorbs short BLE hiccups while preventing ring_buf overflow,
+        // and returns -ECONNRESET immediately if the link drops.
         uint32_t tx_gen = 0U;
-        if (transport_bulk_tx_acquire_gen(K_FOREVER, &tx_gen) != 0) {
+        if (transport_bulk_tx_acquire_gen(K_MSEC(400), &tx_gen) != 0) {
             return false;
         }
 
@@ -1987,6 +2101,44 @@ void transport_flush_storage_pack(void)
 #endif
 }
 
+static void pusher_reconcile_idle_spill(void)
+{
+    struct bt_conn *conn = get_current_connection_ref();
+    bool streaming_enabled = false;
+    if (conn && current_mtu >= MINIMAL_PACKET_SIZE && capture_mute_should_capture()) {
+        streaming_enabled = bt_gatt_is_subscribed(conn, &audio_service.attrs[1], BT_GATT_CCC_NOTIFY);
+    }
+    if (conn) {
+        bt_conn_unref(conn);
+    }
+
+    bool sd_avail = false;
+#ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
+    sd_avail = is_sd_on();
+#endif
+    bool exited_spill = false;
+    int64_t now_ms = k_uptime_get();
+    uint32_t queued = live_tx_queue_depth();
+    {
+        k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
+        if (!streaming_enabled) {
+            if (omi_live_spill_is_active(&live_spill_fsm)) {
+                exited_spill = true;
+            }
+            omi_live_spill_reset(&live_spill_fsm);
+        } else if (omi_live_spill_is_active(&live_spill_fsm)) {
+            (void) omi_live_spill_should_send_live(
+                &live_spill_fsm, now_ms, link_tx_fsm.tx_in_flight, queued, sd_avail, &exited_spill);
+        }
+        k_spin_unlock(&link_tx_lock, key);
+    }
+#ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
+    if (exited_spill && live_pack_ready && live_pack.offset > 0U) {
+        storage_pack_drain();
+    }
+#endif
+}
+
 void pusher(void)
 {
     k_msleep(500);
@@ -2021,7 +2173,54 @@ void pusher(void)
             bool sent = false;
             /* Issue #5054: a mute also stops frames already queued from reaching the phone. */
             if (conn && is_subscribed && capture_mute_should_capture()) {
-                sent = push_to_gatt(conn);
+                bool sd_avail = false;
+#ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
+                sd_avail = is_sd_on();
+#endif
+                bool try_live = true;
+                bool exited_spill = false;
+                {
+                    int64_t now_ms = k_uptime_get();
+                    uint32_t queued = live_tx_queue_depth();
+                    k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
+                    last_live_frame_ms = now_ms;
+                    try_live = omi_live_spill_should_send_live(
+                        &live_spill_fsm, now_ms, link_tx_fsm.tx_in_flight, queued, sd_avail, &exited_spill);
+                    /* If a slow link pushed the ring buffer to high water without an
+                     * individual acquire timing out, spill proactively before overflow. */
+                    if (try_live && sd_avail && queued >= LIVE_TX_SPILL_HIGH_WATER_FRAMES &&
+                        omi_link_tx_is_open(&link_tx_fsm)) {
+                        (void) omi_live_spill_on_tx_failed(&live_spill_fsm, now_ms, sd_avail);
+                        try_live = false;
+                    }
+                    k_spin_unlock(&link_tx_lock, key);
+                }
+#ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
+                if (exited_spill && live_pack_ready && live_pack.offset > 0U) {
+                    storage_pack_drain();
+                }
+#endif
+                if (try_live) {
+                    sent = push_to_gatt(conn);
+                    if (!sent) {
+                        int64_t now_ms = k_uptime_get();
+                        k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
+                        if (omi_link_tx_is_open(&link_tx_fsm)) {
+                            (void) omi_live_spill_on_tx_failed(&live_spill_fsm, now_ms, sd_avail);
+                        } else {
+                            omi_live_spill_reset(&live_spill_fsm);
+                        }
+                        k_spin_unlock(&link_tx_lock, key);
+                    }
+                } else {
+                    /* Advance packet counter across spilled frames so the phone
+                     * sees the gap when live resumes and pulls offline storage. */
+                    packet_next_index++;
+                }
+            } else {
+                k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
+                omi_live_spill_reset(&live_spill_fsm);
+                k_spin_unlock(&link_tx_lock, key);
             }
 
             button_audio_frame(conn, sys_get_le32(tx_buffer + 2), sent, packet_next_index);
@@ -2048,8 +2247,14 @@ void pusher(void)
                 } else if (session_before != 0U) {
                     write_to_storage(0U, packet_next_index);
                 } else if (!sent) {
-                    storage_pack_init();
-                    live_pack.invalidate_next = true;
+                    if (is_sd_on()) {
+                        storage_full_warned = false;
+                        write_to_storage(0U, packet_next_index);
+                    } else {
+                        storage_pack_init();
+                        live_pack.invalidate_next = true;
+                        atomic_inc(&omi_live_persist_frames_dropped);
+                    }
                 }
             } else {
                 if (is_sd_on()) {
@@ -2074,6 +2279,13 @@ void pusher(void)
             if (conn) {
                 bt_conn_unref(conn);
             }
+        }
+
+        /* Time-based spill exit + mute/unsubscribe reset even when no new frames
+         * arrive (e.g. T5838 AAD sleep or capture mute), so sync never stalls. */
+        pusher_reconcile_idle_spill();
+        if (!transport_live_audio_congested()) {
+            k_sem_give(&sync_tx_wake_sem);
         }
 
 #ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
@@ -2117,6 +2329,7 @@ int transport_off()
     {
         k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
         omi_link_tx_fsm_on_stop(&link_tx_fsm);
+        omi_live_spill_reset(&live_spill_fsm);
         k_spin_unlock(&link_tx_lock, key);
     }
     link_tx_wake_all();
@@ -2233,11 +2446,16 @@ int transport_start()
     int err = 0;
 
     atomic_set(&pusher_stop_flag, 0);
+    atomic_set(&live_tx_waiters, 0);
     {
         uint8_t bulk_cap =
             omi_link_tx_compute_capacity(CONFIG_BT_CONN_TX_MAX, CONFIG_BT_BUF_ACL_TX_COUNT, AUDIO_TX_RESERVED_SLOTS);
         k_spinlock_key_t key = k_spin_lock(&link_tx_lock);
         omi_link_tx_fsm_init(&link_tx_fsm, bulk_cap);
+        omi_link_tx_set_live_reserved(&link_tx_fsm, LIVE_AUDIO_RESERVED_SLOTS);
+        omi_link_tx_set_sync_active_max(&link_tx_fsm, LIVE_SYNC_ACTIVE_MAX);
+        omi_live_spill_init(&live_spill_fsm, LIVE_SPILL_HOLD_MS, LIVE_SYNC_HOLDOFF_MS);
+        last_live_frame_ms = 0;
         k_spin_unlock(&link_tx_lock, key);
     }
 
@@ -2373,7 +2591,7 @@ int transport_start()
                                               NULL,
                                               NULL,
                                               NULL,
-                                              K_PRIO_PREEMPT(7),
+                                              K_PRIO_PREEMPT(6),
                                               0,
                                               K_NO_WAIT);
     if (thread == NULL) {

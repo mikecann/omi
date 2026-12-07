@@ -328,12 +328,14 @@ static void storage_nomem_backoff(void)
 static void storage_data_tx_done(struct bt_conn *conn, void *user_data)
 {
     ARG_UNUSED(conn);
-    transport_bulk_tx_release_gen((uint32_t) (uintptr_t) user_data);
+    transport_sync_tx_release_gen((uint32_t) (uintptr_t) user_data);
 }
 
 /* Send a bulk DATA notification through the shared TX throttle so the sync
  * stream never consumes the TX buffers reserved for short control notifications
- * (battery / charging / status). Returns 0 on success, -EAGAIN if unsubscribed,
+ * (battery / charging / status) or starves live audio. Sleeps inside
+ * transport_sync_tx_acquire_gen while live audio is congested so write_to_gatt
+ * doesn't busy-loop at 2 ms. Returns 0 on success, -EAGAIN if unsubscribed,
  * -ECONNRESET if disconnected, -ENOMEM if no throttle slot / no buffer. */
 static int storage_notify_data(struct bt_conn *conn, const void *data, uint16_t len)
 {
@@ -342,7 +344,7 @@ static int storage_notify_data(struct bt_conn *conn, const void *data, uint16_t 
     }
 
     uint32_t tx_gen = 0U;
-    int acq = transport_bulk_tx_acquire_gen(K_MSEC(200), &tx_gen);
+    int acq = transport_sync_tx_acquire_gen(K_MSEC(50), &tx_gen);
     if (acq == -ECONNRESET) {
         return -ECONNRESET;
     }
@@ -361,7 +363,7 @@ static int storage_notify_data(struct bt_conn *conn, const void *data, uint16_t 
     int err = bt_gatt_notify_cb(conn, &params);
     if (err) {
         /* Callback will not fire -> release the permit we just took. */
-        transport_bulk_tx_release_gen(tx_gen);
+        transport_sync_tx_release_gen(tx_gen);
     } else if (len > 0U) {
         atomic_add(&sync_confirmed_bytes, (atomic_val_t) (len - 1U));
     }
@@ -850,6 +852,7 @@ static void write_to_gatt(uint32_t bound_epoch)
         int err = storage_notify_data(conn, data_notify_buf, payload + 1U);
         bt_conn_unref(conn);
         if (err == -ENOMEM) {
+            omi_wdog_supervisor_beat(OMI_WDOG_SUBSYS_STORAGE);
             storage_nomem_backoff();
             if (consume_stop_request()) {
                 return;
