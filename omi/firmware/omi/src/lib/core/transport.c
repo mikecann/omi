@@ -32,6 +32,7 @@
 #include "haptic.h"
 #include "lib/battery/battery.h"
 #include "mic.h"
+#include "motion_watch.h"
 #include "recovery_diagnostics.h"
 #ifdef CONFIG_OMI_ENABLE_MONITOR
 #include "monitor.h"
@@ -301,6 +302,16 @@ static ssize_t settings_power_control_read_handler(struct bt_conn *conn,
 static struct bt_uuid_128 settings_device_name_characteristic_uuid =
     BT_UUID_INIT_128(BT_UUID_128_ENCODE(0x19B10014, 0xE8F2, 0x537E, 0x4F6C, 0xD104768A1214));
 
+/* Worn-or-carried state: 1 moving, 0 still. Subscribing turns the motion watch on. */
+static struct bt_uuid_128 settings_motion_characteristic_uuid =
+    BT_UUID_INIT_128(BT_UUID_128_ENCODE(0x19B10017, 0xE8F2, 0x537E, 0x4F6C, 0xD104768A1214));
+static void motion_ccc_config_changed_handler(const struct bt_gatt_attr *attr, uint16_t value);
+static ssize_t settings_motion_read_handler(struct bt_conn *conn,
+                                            const struct bt_gatt_attr *attr,
+                                            void *buf,
+                                            uint16_t len,
+                                            uint16_t offset);
+
 static struct bt_gatt_attr settings_service_attr[] = {
     BT_GATT_PRIMARY_SERVICE(&settings_service_uuid),
     BT_GATT_CHARACTERISTIC(&settings_dim_ratio_characteristic_uuid.uuid,
@@ -342,6 +353,14 @@ static struct bt_gatt_attr settings_service_attr[] = {
                            settings_device_name_read_handler,
                            settings_device_name_write_handler,
                            NULL),
+    /* Appended, like the others, so charging notify stays on attrs[6]. */
+    BT_GATT_CHARACTERISTIC(&settings_motion_characteristic_uuid.uuid,
+                           BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
+                           BT_GATT_PERM_READ,
+                           settings_motion_read_handler,
+                           NULL,
+                           NULL),
+    BT_GATT_CCC(motion_ccc_config_changed_handler, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
 };
 
 static struct bt_gatt_service settings_service = BT_GATT_SERVICE(settings_service_attr);
@@ -760,6 +779,61 @@ static void audio_ccc_config_changed_handler(const struct bt_gatt_attr *attr, ui
     }
 }
 
+static ssize_t settings_motion_read_handler(struct bt_conn *conn,
+                                            const struct bt_gatt_attr *attr,
+                                            void *buf,
+                                            uint16_t len,
+                                            uint16_t offset)
+{
+    uint8_t moving = motion_watch_is_moving() ? 1U : 0U;
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, &moving, sizeof(moving));
+}
+
+/* The accelerometer only runs while the phone is subscribed. */
+static void motion_ccc_config_changed_handler(const struct bt_gatt_attr *attr, uint16_t value)
+{
+    ARG_UNUSED(attr);
+
+    if (value == BT_GATT_CCC_NOTIFY) {
+        LOG_INF("Client subscribed for motion notifications");
+        motion_watch_start();
+    } else {
+        LOG_INF("Client unsubscribed from motion notifications");
+        motion_watch_stop();
+    }
+}
+
+/* System workqueue, from the motion watch. False asks it to offer the state again. */
+static bool motion_state_changed(bool moving)
+{
+    struct bt_conn *conn = NULL;
+    {
+        k_spinlock_key_t key = k_spin_lock(&connection_lock);
+        if (current_connection != NULL) {
+            conn = bt_conn_ref(current_connection);
+        }
+        k_spin_unlock(&connection_lock, key);
+    }
+    if (conn == NULL) {
+        return true;
+    }
+
+    bool sent = true;
+    const struct bt_gatt_attr *attr = bt_gatt_find_by_uuid(settings_service.attrs,
+                                                           settings_service.attr_count,
+                                                           &settings_motion_characteristic_uuid.uuid);
+    if (attr != NULL && bt_gatt_is_subscribed(conn, attr, BT_GATT_CCC_NOTIFY)) {
+        uint8_t value = moving ? 1U : 0U;
+        int err = bt_gatt_notify(conn, attr, &value, sizeof(value));
+        if (err) {
+            LOG_WRN("Motion notify failed: %d", err);
+            sent = err == -ENOTCONN;
+        }
+    }
+    bt_conn_unref(conn);
+    return sent;
+}
+
 static void charging_status_ccc_config_changed_handler(const struct bt_gatt_attr *attr, uint16_t value)
 {
     ARG_UNUSED(attr);
@@ -1010,6 +1084,7 @@ features_read_handler(struct bt_conn *conn, const struct bt_gatt_attr *attr, voi
     // Persistent capture mute (NVS + BLE). Always present on this firmware.
     features |= OMI_FEATURE_CAPTURE_MUTE;
     features |= OMI_FEATURE_POWER_CONTROL;
+    features |= OMI_FEATURE_MOTION_WATCH;
 
     return bt_gatt_attr_read(conn, attr, buf, len, offset, &features, sizeof(features));
 }
@@ -1353,6 +1428,9 @@ static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
     mtu_recheck_attempts = 0;
 
     is_connected = false;
+
+    /* Nobody is listening: put the accelerometer back in power-down. */
+    motion_watch_stop();
 
     /* Close the bulk TX permit gate and wake any waiting pusher/storage threads
      * immediately so they release their bt_conn_ref and Zephyr can resume adv. */
@@ -2545,6 +2623,7 @@ int transport_start()
     // Start advertising
     k_work_init_delayable(&adv_name_update_work, adv_name_update_work_handler);
     bt_gatt_service_register(&audio_service);
+    motion_watch_set_listener(motion_state_changed);
     bt_gatt_service_register(&settings_service);
     bt_gatt_service_register(&features_service);
     bt_gatt_service_register(&time_sync_service);

@@ -19,6 +19,8 @@ typedef enum {
     OMI_FEATURE_DEVICE_NAME = (1 << 9),
     OMI_FEATURE_CAPTURE_MUTE = (1 << 10),
     OMI_FEATURE_POWER_CONTROL = (1 << 11),
+    /* Worn-or-carried notifications (19B10017). Not the legacy raw accelerometer service. */
+    OMI_FEATURE_MOTION_WATCH = (1 << 12),
 } omi_feature_t;
 
 #endif // FEATURES_H

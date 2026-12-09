@@ -29,6 +29,7 @@ file(GLOB app_sources
     src/wdog_supervisor_zephyr.c
     src/rtc.c
     src/imu.c
+    src/motion_watch.c
 )
 
 if(CONFIG_OMI_ENABLE_T5838_AAD)
@@ -51,6 +52,7 @@ file(GLOB core_sources
     src/lib/core/watchdog_supervisor.c
     src/lib/core/transport.c
     src/lib/core/battery_guard.c
+    src/lib/core/motion_window.c
     src/lib/core/button.c
     src/lib/core/capture_mute.c
     src/lib/core/unit_id.c

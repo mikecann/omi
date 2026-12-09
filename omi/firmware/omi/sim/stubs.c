@@ -64,6 +64,7 @@ int lsm6dsl_time_boot_adjust_rtc(void)
     return 0;
 }
 void lsm6dsl_time_prepare_for_system_off(void) {}
+void motion_watch_shutdown(void) {}
 
 #ifdef CONFIG_OMI_ENABLE_HAPTIC
 int haptic_init(void)

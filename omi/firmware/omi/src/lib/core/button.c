@@ -20,6 +20,7 @@
 #include "imu.h"
 #include "led.h"
 #include "mic.h"
+#include "motion_watch.h"
 #include "transport.h"
 #include "wdog_facade.h"
 #include "wdog_supervisor_zephyr.h"
@@ -548,6 +549,9 @@ void turnoff_all()
     if (rc < 0) {
         LOG_WRN("Watchdog cannot stop (%d); proceeding to System OFF", rc);
     }
+
+    /* The timestamp prep below sets the accelerometer up its own way. */
+    motion_watch_shutdown();
 
     /* Persist an IMU timestamp base so we can estimate time across system_off. */
     lsm6dsl_time_prepare_for_system_off();

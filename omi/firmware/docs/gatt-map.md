@@ -185,6 +185,14 @@ Device name `14` uses feature bit 9; capture mute `15` uses bit 10; power contro
 #10604 cannot reuse these slots. #20483 contributes battery behavior, with no
 additional diagnostics characteristic.
 
+Motion `17` (earshot-cv1 only, 3.0.29-earshot) uses feature bit 12: one byte, read and
+notify, 1 while the pendant is being worn or carried and 0 while still. Subscribing turns
+the motion watch on; unsubscribe, disconnect and power-off turn it off, and the
+accelerometer is in power-down whenever it is off. While on, the accelerometer alone
+runs at 12.5 Hz in low-power mode and is read once a second: moving needs movement in 3
+of the last 8 seconds, still needs 8 quiet seconds. It is not the legacy raw
+accelerometer service (bit 1). See `src/motion_watch.h`.
+
 Power control byte 0 resumes capture, 1 queues orderly power-off, and 2 pauses
 through the persistent mute owner used by `15`. Disconnect and hardware AAD wake
 do not clear pause. Sampling may continue while paused; TX and offline storage

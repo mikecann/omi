@@ -20,6 +20,8 @@ test:
 	$(BUILD_DIR)/test_watchdog
 	$(CC) $(CFLAGS) test_battery_guard.c -o $(BUILD_DIR)/test_battery_guard
 	$(BUILD_DIR)/test_battery_guard
+	$(CC) $(CFLAGS) -iquote ../omi/src/lib/core test_motion_window.c ../omi/src/lib/core/motion_window.c -o $(BUILD_DIR)/test_motion_window
+	$(BUILD_DIR)/test_motion_window
 	$(CC) $(CFLAGS) test_boot_identity.c ../omi/src/boot_identity.c -o $(BUILD_DIR)/test_boot_identity
 	$(BUILD_DIR)/test_boot_identity
 	$(CC) $(CPPFLAGS) $(CFLAGS) test_boot_identity_unsupported.c ../omi/src/boot_identity.c ../omi/src/boot_identity_zephyr.c -o $(BUILD_DIR)/test_boot_identity_unsupported
