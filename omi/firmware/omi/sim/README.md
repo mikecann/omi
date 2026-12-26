@@ -174,7 +174,7 @@ faults: [{op: settings_save, key: omi/muted, rc: -5, boots: [0]}]
 timeline:                                  # absolute ms from first power-on
   - {t: 0, hold: 3500}                     # also tap: [press, gap, press...], button: true
   - {t: 8000, power: cycle}                # cycle | pin_reset | soft_reset
-  - {t: 9000, charger: "on"}               # connected, battery_mv, sd, app_mute, panic,
+  - {t: 9000, charger: "on"}               # connected, battery_mv, sd, app_mute, moving, panic,
                                            # dfu: chunk | chunk-image1 | chunk-net | stopped | pending
 end: 30000
 expect:

@@ -39,6 +39,8 @@
 #endif
 #include "capture_mute.h"
 #include "capture_mute_gatt.h"
+#include "charge_hold.h"
+#include "charge_hold_fsm.h"
 #include "link_tx_fsm.h"
 #include "power_control_gatt.h"
 #include "rtc.h"
@@ -305,6 +307,44 @@ static struct bt_uuid_128 settings_device_name_characteristic_uuid =
 /* Worn-or-carried state: 1 moving, 0 still. Subscribing turns the motion watch on. */
 static struct bt_uuid_128 settings_motion_characteristic_uuid =
     BT_UUID_INIT_128(BT_UUID_128_ENCODE(0x19B10017, 0xE8F2, 0x537E, 0x4F6C, 0xD104768A1214));
+static struct bt_uuid_128 settings_charge_hold_characteristic_uuid =
+    BT_UUID_INIT_128(BT_UUID_128_ENCODE(0x19B10018, 0xE8F2, 0x537E, 0x4F6C, 0xD104768A1214));
+
+/* For an app that connects to a pendant already paused on its charger. */
+static ssize_t settings_charge_hold_read_handler(struct bt_conn *conn,
+                                                 const struct bt_gatt_attr *attr,
+                                                 void *buf,
+                                                 uint16_t len,
+                                                 uint16_t offset)
+{
+    uint8_t hold = charge_hold_get_state();
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, &hold, sizeof(hold));
+}
+
+/* 0 ends the hold ("record now"). The app can't start one: that is what the mute is for. */
+static ssize_t settings_charge_hold_write_handler(struct bt_conn *conn,
+                                                  const struct bt_gatt_attr *attr,
+                                                  const void *buf,
+                                                  uint16_t len,
+                                                  uint16_t offset,
+                                                  uint8_t flags)
+{
+    ARG_UNUSED(conn);
+    ARG_UNUSED(attr);
+    ARG_UNUSED(flags);
+
+    if (offset != 0) {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+    }
+    if (len != 1) {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+    }
+    if (((const uint8_t *) buf)[0] != CHARGE_HOLD_OFF) {
+        return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+    }
+    (void) charge_hold_release();
+    return len;
+}
 static void motion_ccc_config_changed_handler(const struct bt_gatt_attr *attr, uint16_t value);
 static ssize_t settings_motion_read_handler(struct bt_conn *conn,
                                             const struct bt_gatt_attr *attr,
@@ -361,6 +401,12 @@ static struct bt_gatt_attr settings_service_attr[] = {
                            NULL,
                            NULL),
     BT_GATT_CCC(motion_ccc_config_changed_handler, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+    BT_GATT_CHARACTERISTIC(&settings_charge_hold_characteristic_uuid.uuid,
+                           BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,
+                           BT_GATT_PERM_READ | BT_GATT_PERM_WRITE,
+                           settings_charge_hold_read_handler,
+                           settings_charge_hold_write_handler,
+                           NULL),
 };
 
 static struct bt_gatt_service settings_service = BT_GATT_SERVICE(settings_service_attr);
@@ -789,17 +835,17 @@ static ssize_t settings_motion_read_handler(struct bt_conn *conn,
     return bt_gatt_attr_read(conn, attr, buf, len, offset, &moving, sizeof(moving));
 }
 
-/* The accelerometer only runs while the phone is subscribed. */
+/* The phone's half of the motion watch; the charge hold runs it too. */
 static void motion_ccc_config_changed_handler(const struct bt_gatt_attr *attr, uint16_t value)
 {
     ARG_UNUSED(attr);
 
     if (value == BT_GATT_CCC_NOTIFY) {
         LOG_INF("Client subscribed for motion notifications");
-        motion_watch_start();
+        motion_watch_start(MOTION_WATCH_PHONE);
     } else {
         LOG_INF("Client unsubscribed from motion notifications");
-        motion_watch_stop();
+        motion_watch_stop(MOTION_WATCH_PHONE);
     }
 }
 
@@ -1085,6 +1131,7 @@ features_read_handler(struct bt_conn *conn, const struct bt_gatt_attr *attr, voi
     features |= OMI_FEATURE_CAPTURE_MUTE;
     features |= OMI_FEATURE_POWER_CONTROL;
     features |= OMI_FEATURE_MOTION_WATCH;
+    features |= OMI_FEATURE_CHARGE_HOLD;
 
     return bt_gatt_attr_read(conn, attr, buf, len, offset, &features, sizeof(features));
 }
@@ -1429,8 +1476,8 @@ static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
 
     is_connected = false;
 
-    /* Nobody is listening: put the accelerometer back in power-down. */
-    motion_watch_stop();
+    /* Nobody is listening: back to power-down, unless the charge hold still needs it. */
+    motion_watch_stop(MOTION_WATCH_PHONE);
 
     /* Close the bulk TX permit gate and wake any waiting pusher/storage threads
      * immediately so they release their bt_conn_ref and Zephyr can resume adv. */

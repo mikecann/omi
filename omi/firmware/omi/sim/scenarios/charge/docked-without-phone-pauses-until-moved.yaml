@@ -1,0 +1,19 @@
+id: charge/docked-without-phone-pauses-until-moved
+summary: >
+  Docked with the phone's Bluetooth off, a pendant used to record all night. It now pauses
+  itself on the charger, stays paused once full, and records again when picked up.
+tags: [fix]
+timeline:
+  - {t: 10000, charger: "on"}
+  - {t: 30000, charger: "off"}
+  - {t: 50000, power: soft_reset}
+  - {t: 60000, charger: "on"}
+  - {t: 80000, charger: "off"}
+  - {t: 90000, moving: true}
+end: 110000
+expect:
+  boot_count: 2
+  boots:
+    - {muted: 0, should_capture: false, sd_paused: true, log: ["Charge hold 0 -> 1", "Charge hold 1 -> 2"]}
+    - {exit: stop, muted: 0, should_capture: true, sd_paused: false, log: ["Charge hold 2 -> 0"]}
+  invariants: [mute-follows-app]

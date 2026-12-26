@@ -16,6 +16,13 @@ int safe_mode_settings_set(const char *name, size_t len, settings_read_cb read_c
     return -ENOENT;
 }
 
+/* Stands in for charge_hold.c; its state machine has its own test. */
+static bool charge_held;
+bool charge_hold_is_active(void)
+{
+    return charge_held;
+}
+
 static uint8_t persisted;
 static int save_error;
 static unsigned writes;
@@ -129,6 +136,21 @@ int main(void)
     assert(capture_mute_is_set());
     read_result = 1;
     assert(app_settings_init() == 0);
+    assert(capture_mute_should_capture());
+
+    /* The pendant's own pause on the charger stops capture without touching the app's mute. */
+    charge_held = true;
+    assert(!capture_mute_should_capture());
+    assert(!capture_mute_is_set());
+    assert(capture_mute_gatt_write(&pause, 1, 0) == 1);
+    assert(charge_held); /* a mute leaves the hold alone */
+    charge_held = false;
+    assert(!capture_mute_should_capture()); /* the end of a hold cannot clear the app's mute */
+    /* Clearing the app's mute on the charger doesn't start capture there. */
+    charge_held = true;
+    assert(capture_mute_gatt_write(&resume, 1, 0) == 1);
+    assert(!capture_mute_is_set() && !capture_mute_should_capture());
+    charge_held = false;
     assert(capture_mute_should_capture());
 
     const unsigned before = writes;

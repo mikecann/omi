@@ -1,0 +1,17 @@
+id: charge/boots-on-charger-held-app-mute-is-separate
+summary: >
+  A flat pendant put on its dock boots there already paused. The app setting and clearing its
+  mute doesn't start a recording on the dock.
+tags: [fix]
+initial: {charging: true}
+timeline:
+  - {t: 15000, power: soft_reset}
+  - {t: 20000, app_mute: 1}
+  - {t: 30000, app_mute: 0}
+end: 60000
+expect:
+  boot_count: 2
+  boots:
+    - {muted: 0, should_capture: false, sd_paused: true, sd_written: 0}
+    - {exit: stop, muted: 0, should_capture: false, sd_paused: true, sd_written: 0, not_log: ["Charge hold released"]}
+  invariants: [mute-follows-app]

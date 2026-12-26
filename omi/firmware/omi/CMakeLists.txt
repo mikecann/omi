@@ -55,6 +55,8 @@ file(GLOB core_sources
     src/lib/core/motion_window.c
     src/lib/core/button.c
     src/lib/core/capture_mute.c
+    src/lib/core/charge_hold.c
+    src/lib/core/charge_hold_fsm.c
     src/lib/core/unit_id.c
 )
 

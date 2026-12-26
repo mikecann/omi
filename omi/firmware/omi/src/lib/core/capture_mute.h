@@ -10,12 +10,15 @@
  * capture. Only an explicit unmute from the app resumes it. Mute fails
  * closed: an unreadable or unloadable setting, or a mute whose NVS write
  * fails, leaves capture off (3.0.24).
+ *
+ * On the charger the pendant also pauses itself (charge_hold.h). The two are
+ * separate, and capture needs both to allow it: neither ever changes the other.
  */
 
 /** Persist mute and apply runtime side effects (SD write pause). */
 int capture_mute_set(bool muted);
 
-/** True when the persisted mute flag is set. */
+/** True when the persisted mute flag is set. Says nothing about the charge hold. */
 bool capture_mute_is_set(void);
 
 /**

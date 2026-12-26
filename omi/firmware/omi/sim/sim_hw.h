@@ -23,4 +23,7 @@ bool omi_sim_transport_up(void);
 /* stubs.c: deliver one image-management event to the registered mcumgr callback. */
 void omi_sim_dfu(int op);
 
+/* What the stubbed motion watch reports (stubs.c). */
+void omi_sim_set_moving(bool moving);
+
 #endif

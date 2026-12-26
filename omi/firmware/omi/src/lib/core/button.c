@@ -15,6 +15,8 @@
 #include <zephyr/sys/poweroff.h>
 
 #include "button_fsm.h"
+#include "capture_mute.h"
+#include "charge_hold.h"
 #include "end_checkpoint.h"
 #include "haptic.h"
 #include "imu.h"
@@ -31,6 +33,7 @@
 LOG_MODULE_REGISTER(button, CONFIG_LOG_DEFAULT_LEVEL);
 
 extern bool is_off;
+extern bool is_connected;
 
 static void button_ccc_config_changed_handler(const struct bt_gatt_attr *attr, uint16_t value);
 static ssize_t button_data_read_characteristic(struct bt_conn *conn,
@@ -303,6 +306,14 @@ void check_button_level(struct k_work *work_item)
     switch (ev) {
     case OMI_BTN_EV_SINGLE_TAP:
         LOG_INF("single tap detected\n");
+        /* A tap can only ever start capture, and does nothing while the app has it muted: a knock
+         * on the dock must not end the hold that is there for when the mute goes. With the app
+         * connected, it does the buzz. */
+        if (!capture_mute_is_set() && charge_hold_release() && !is_connected) {
+#ifdef CONFIG_OMI_ENABLE_HAPTIC
+            play_haptic_milli(100);
+#endif
+        }
         notify_tap();
         break;
     case OMI_BTN_EV_DOUBLE_TAP:

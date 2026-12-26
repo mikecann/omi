@@ -1,0 +1,19 @@
+id: charge/tap-on-dock-records
+summary: >
+  A tap ends the pause on the charger. While the app has it muted a tap does nothing, so the
+  pause is still there when the mute goes.
+tags: [fix]
+initial: {charging: true}
+timeline:
+  - {t: 10000, tap: [120]}
+  - {t: 20000, power: soft_reset}
+  - {t: 25000, app_mute: 1}
+  - {t: 30000, tap: [120]}
+  - {t: 35000, app_mute: 0}
+end: 45000
+expect:
+  boot_count: 2
+  boots:
+    - {muted: 0, should_capture: true, sd_paused: false, log: ["Charge hold released"]}
+    - {exit: stop, muted: 0, should_capture: false, sd_paused: true, not_log: ["Charge hold released"]}
+  invariants: [mute-follows-app]

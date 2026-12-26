@@ -63,11 +63,13 @@ static const struct i2c_dt_spec imu = I2C_DT_SPEC_GET(DT_ALIAS(lsm6dsl));
 static void poll_work_handler(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(poll_work, poll_work_handler);
 
-static atomic_t wanted;
+static atomic_t wanted; /* bits of enum motion_watch_user */
+static atomic_t broken; /* the last tries to read the chip all failed */
 static atomic_t shut_down;
 static atomic_t moving;
-/* A new subscriber starts from a clean window, even if the last stop never ran. */
+/* The watch starts from a clean window, even if the last stop never ran. */
 static atomic_t fresh_start;
+static atomic_t phone_is_new; /* just subscribed: tell it whatever the last one was told */
 static motion_watch_listener_t listener;
 
 /* Only touched on the system workqueue (and in shutdown, once the work is cancelled). */
@@ -137,11 +139,14 @@ static int chip_moved(bool *moved)
     return 0;
 }
 
-static void begin_window(void)
+/* The chip needs a moment after power-up, but not when it was already running. */
+static void begin_window(bool powered_up)
 {
     motion_window_reset(&window);
-    settle_left = SETTLE_POLLS;
-    have_sample = false;
+    if (powered_up) {
+        settle_left = SETTLE_POLLS;
+        have_sample = false;
+    }
     told_phone = false;
     atomic_set(&moving, 0);
 }
@@ -149,7 +154,10 @@ static void begin_window(void)
 static void tell_phone(void)
 {
     bool now_moving = atomic_get(&moving) != 0;
-    if (listener == NULL || (told_phone && told_moving == now_moving)) {
+    if (atomic_cas(&phone_is_new, 1, 0)) {
+        told_phone = false;
+    }
+    if (!(atomic_get(&wanted) & MOTION_WATCH_PHONE) || listener == NULL || (told_phone && told_moving == now_moving)) {
         return;
     }
     /* A notification that found no buffer is offered again on the next poll. */
@@ -186,6 +194,7 @@ static void poll_work_handler(struct k_work *work)
 
     if (!device_is_ready(imu.bus)) {
         LOG_WRN("Motion watch off: I2C bus not ready");
+        atomic_set(&broken, 1);
         atomic_set(&wanted, 0);
         return;
     }
@@ -196,19 +205,21 @@ static void poll_work_handler(struct k_work *work)
         /* Running even if this fails: some writes may have landed, so stop must undo them. */
         running = true;
         err = chip_start();
-        begin_window();
+        begin_window(true);
         if (!err) {
             configured = true;
             LOG_INF("Motion watch on");
         }
     } else {
         if (fresh) {
-            begin_window();
+            begin_window(false);
         }
         bool moved = false;
         err = chip_moved(&moved);
         if (!err) {
-            if (settle_left > 0) {
+            if (fresh) {
+                /* This read covers the second before the clean window began. */
+            } else if (settle_left > 0) {
                 settle_left--;
             } else if (motion_window_feed(&window, moved)) {
                 atomic_set(&moving, window.moving ? 1 : 0);
@@ -230,11 +241,13 @@ static void poll_work_handler(struct k_work *work)
             }
             configured = false;
             atomic_set(&moving, 0);
+            atomic_set(&broken, 1);
             k_work_schedule(&poll_work, SICK_BUS_INTERVAL);
             return;
         }
     } else {
         i2c_errors = 0;
+        atomic_set(&broken, 0);
         tell_phone();
     }
     k_work_schedule(&poll_work, POLL_INTERVAL);
@@ -245,19 +258,41 @@ void motion_watch_set_listener(motion_watch_listener_t new_listener)
     listener = new_listener;
 }
 
-void motion_watch_start(void)
+void motion_watch_start(enum motion_watch_user user)
 {
     if (atomic_get(&shut_down)) {
         return;
     }
-    atomic_set(&fresh_start, 1);
-    atomic_set(&wanted, 1);
+    if (user == MOTION_WATCH_PHONE) {
+        atomic_set(&phone_is_new, 1);
+    }
+    /* A phone connecting while the pendant is being picked up must not wipe that movement. */
+    const atomic_val_t others = ~(atomic_val_t) user;
+    if (!(atomic_get(&wanted) & others)) {
+        atomic_set(&fresh_start, 1);
+    }
+    if (!(atomic_or(&wanted, user) & others)) {
+        atomic_set(&fresh_start, 1); /* the other user stopped just now */
+    }
     k_work_reschedule(&poll_work, K_NO_WAIT);
 }
 
-void motion_watch_stop(void)
+void motion_watch_restart_window(void)
 {
-    atomic_set(&wanted, 0);
+    if (atomic_get(&shut_down) || !atomic_get(&wanted)) {
+        return;
+    }
+    atomic_set(&fresh_start, 1);
+    atomic_set(&moving, 0);
+    k_work_reschedule(&poll_work, K_NO_WAIT);
+}
+
+void motion_watch_stop(enum motion_watch_user user)
+{
+    atomic_val_t before = atomic_and(&wanted, ~(atomic_val_t) user);
+    if ((before & ~(atomic_val_t) user) != 0) {
+        return; /* the other user still needs it */
+    }
     atomic_set(&moving, 0);
     /* The handler powers the accelerometer down; reschedule so it runs now. */
     k_work_reschedule(&poll_work, K_NO_WAIT);
@@ -287,6 +322,11 @@ void motion_watch_shutdown(void)
     }
     running = false;
     configured = false;
+}
+
+bool motion_watch_is_working(void)
+{
+    return atomic_get(&broken) == 0;
 }
 
 bool motion_watch_is_moving(void)

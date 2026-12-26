@@ -353,6 +353,10 @@ static void apply(const struct omi_sim_event *ev)
             printk("SIM: app writes mute=%d (rc=%d)\n", ev->value, capture_mute_set(ev->value != 0));
         }
         break;
+    case OMI_SIM_EV_MOVING:
+        omi_sim_set_moving(ev->value != 0);
+        printk("SIM: pendant %s\n", ev->value ? "moving" : "still");
+        break;
     case OMI_SIM_EV_DFU:
         omi_sim_dfu(ev->value);
         break;

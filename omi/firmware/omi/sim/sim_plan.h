@@ -20,6 +20,7 @@ enum omi_sim_event_kind {
     OMI_SIM_EV_SD = 6,        /* value: omi_sim_sd_state */
     OMI_SIM_EV_APP_MUTE = 7,  /* capture_mute_set(value): the app's mute GATT write */
     OMI_SIM_EV_DFU = 8,       /* value: enum omi_sim_dfu_op, delivered to the mcumgr callback */
+    OMI_SIM_EV_MOVING = 9,    /* value: 1 the motion watch would say worn or carried, 0 still */
 };
 
 /* Image-management events an SMP client can cause (no SMP or radio is simulated). */

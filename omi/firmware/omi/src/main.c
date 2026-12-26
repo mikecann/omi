@@ -15,6 +15,7 @@
 #include "lib/core/monitor.h"
 #endif
 #include "lib/core/capture_mute.h"
+#include "lib/core/charge_hold.h"
 #include "lib/core/settings.h"
 #include "lib/core/transport.h"
 #ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
@@ -94,6 +95,14 @@ void set_led_state()
     bool green = false;
     bool blue = false;
     bool red = false;
+
+    /* Paused on the charger: dark, once the first seconds have shown that it's charging. */
+    if (charge_hold_is_active()) {
+        set_led_green(false);
+        set_led_blue(false);
+        set_led_red(false);
+        return;
+    }
 
     if (is_charging) {
 #ifdef CONFIG_OMI_ENABLE_BATTERY
@@ -245,6 +254,7 @@ int main(void)
         return ret;
     }
     LOG_INF("Battery initialized");
+    charge_hold_boot();
 #endif
 
     // Initialize button
@@ -340,6 +350,7 @@ int main(void)
         monitor_log_metrics();
 #endif
 
+        charge_hold_tick();
         set_led_state();
         k_msleep(1000);
     }

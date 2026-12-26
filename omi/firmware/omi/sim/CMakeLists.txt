@@ -26,6 +26,8 @@ target_sources(app PRIVATE
   ../src/lib/core/button.c
   ../src/lib/core/button_fsm.c
   ../src/lib/core/capture_mute.c
+  ../src/lib/core/charge_hold.c
+  ../src/lib/core/charge_hold_fsm.c
   ../src/lib/core/custody.c
   ../src/lib/core/sd_power_fsm.c
   ../src/lib/core/watchdog_supervisor.c

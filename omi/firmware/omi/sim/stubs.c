@@ -21,6 +21,7 @@
 #include "lib/core/sd_card.h"
 #include "lib/core/storage.h"
 #include "lib/core/transport.h"
+#include "motion_watch.h"
 #include "safe_mode.h"
 #include "safe_mode_sim_mgmt.h"
 #include "sim_hw.h"
@@ -64,6 +65,40 @@ int lsm6dsl_time_boot_adjust_rtc(void)
     return 0;
 }
 void lsm6dsl_time_prepare_for_system_off(void) {}
+
+/* ---- motion ----------------------------------------------------------- */
+/* The real watch reads an I2C chip. Like it, this one only reports while something
+ * wants it, and movement from before a clean window is forgotten. */
+static atomic_t motion_users;
+static atomic_t motion_moving;
+void omi_sim_set_moving(bool moving)
+{
+    atomic_set(&motion_moving, moving ? 1 : 0);
+}
+void motion_watch_start(enum motion_watch_user user)
+{
+    if (!(atomic_or(&motion_users, user) & user)) {
+        printk("SIM: motion watch on (user %d)\n", user);
+    }
+}
+void motion_watch_stop(enum motion_watch_user user)
+{
+    if (atomic_and(&motion_users, ~(atomic_val_t) user) & user) {
+        printk("SIM: motion watch off (user %d)\n", user);
+    }
+}
+void motion_watch_restart_window(void)
+{
+    atomic_set(&motion_moving, 0);
+}
+bool motion_watch_is_moving(void)
+{
+    return atomic_get(&motion_users) != 0 && atomic_get(&motion_moving) != 0;
+}
+bool motion_watch_is_working(void)
+{
+    return true;
+}
 void motion_watch_shutdown(void) {}
 
 #ifdef CONFIG_OMI_ENABLE_HAPTIC

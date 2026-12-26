@@ -13,6 +13,7 @@
 #include <zephyr/sys/atomic.h>
 
 #include "diagnostics.h"
+#include "lib/core/capture_mute.h"
 #include "lib/core/config.h"
 #include "lib/core/end_checkpoint.h"
 #include "lib/core/mic_aad_fsm.h"
@@ -189,20 +190,27 @@ static void mic_thread_function(void *p1, void *p2, void *p3)
         }
 
         /* True hardware mute (Earshot fork): stop PDM + Opus capture while
-         * captureMute (19B10015) is active instead of encoding 50 fps to drop. */
-        if (app_settings_get_muted() != 0) {
+         * captureMute (19B10015) or the charge hold is active instead of encoding 50 fps to drop. */
+        if (!capture_mute_should_capture()) {
             (void) dmic_trigger(dmic_dev, DMIC_TRIGGER_STOP);
-            while (mic_running && app_settings_get_muted() != 0 && !atomic_get(&mic_stop_req)) {
+            /* Leave only once the PDM is going again (or on a stop request): reads never restart
+             * it, so falling through with it stopped would be silence for good. The wait comes
+             * first because a START before the STOP has finished does nothing. */
+            bool restarted = false;
+            while (mic_running && !restarted && !atomic_get(&mic_stop_req)) {
                 k_msleep(250);
+                if (capture_mute_should_capture()) {
+                    int err = dmic_trigger(dmic_dev, DMIC_TRIGGER_START);
+                    restarted = err >= 0;
+                    if (!restarted) {
+                        LOG_ERR("Mic restart failed (%d), trying again", err);
+                    }
+                }
             }
-            if (atomic_get(&mic_stop_req)) {
+            if (!restarted && atomic_get(&mic_stop_req)) {
                 mic_running = false;
                 atomic_clear(&mic_stop_req);
                 k_sem_give(&mic_stopped_sem);
-                continue;
-            }
-            if (mic_running) {
-                (void) dmic_trigger(dmic_dev, DMIC_TRIGGER_START);
             }
             continue;
         }

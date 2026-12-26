@@ -21,6 +21,8 @@ typedef enum {
     OMI_FEATURE_POWER_CONTROL = (1 << 11),
     /* Worn-or-carried notifications (19B10017). Not the legacy raw accelerometer service. */
     OMI_FEATURE_MOTION_WATCH = (1 << 12),
+    /* The pendant pauses itself on the charger (19B10018). */
+    OMI_FEATURE_CHARGE_HOLD = (1 << 13),
 } omi_feature_t;
 
 #endif // FEATURES_H

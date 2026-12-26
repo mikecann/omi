@@ -2,6 +2,7 @@
 
 #include <zephyr/logging/log.h>
 
+#include "charge_hold.h"
 #include "settings.h"
 #ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
 #include "sd_card.h"
@@ -12,7 +13,13 @@ LOG_MODULE_REGISTER(capture_mute, CONFIG_LOG_DEFAULT_LEVEL);
 void capture_mute_apply_runtime(void)
 {
 #ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
-    sd_write_pause(capture_mute_is_set());
+    /* Two threads can get here at once (the app's write, the charge hold). Checking again
+     * after writing means the last one out always leaves the pause matching the state. */
+    bool paused;
+    do {
+        paused = !capture_mute_should_capture();
+        sd_write_pause(paused);
+    } while (paused != !capture_mute_should_capture());
 #endif
 }
 
@@ -36,5 +43,5 @@ bool capture_mute_is_set(void)
 bool capture_mute_should_capture(void)
 {
     /* Issue #5054: muted devices must not store or TX, even when BLE drops. */
-    return !capture_mute_is_set();
+    return !capture_mute_is_set() && !charge_hold_is_active();
 }

@@ -3,13 +3,13 @@
 
 #include <stdbool.h>
 
-/* Tells the phone whether the pendant is being worn or carried, so it can
- * start recording again after a charge without a tap.
+/* Says whether the pendant is being worn or carried, so capture can start again
+ * after a charge without a tap.
  *
- * Off by default: the accelerometer stays in power-down. The phone turns the
- * watch on by subscribing to the motion characteristic, which it only does
- * while capture is paused after charging, and it goes off again on
- * unsubscribe, disconnect and power-off. While on, the accelerometer runs
+ * Off by default: the accelerometer stays in power-down. It runs while either user
+ * wants it: the phone, by subscribing to the motion characteristic (until it
+ * unsubscribes or disconnects), and the pendant's own charge hold (charge_hold.h).
+ * Power-off ends both. While on, the accelerometer runs
  * alone at 12.5 Hz in low-power mode and is read once a second over I2C (the
  * INT1 line has never been exercised on sealed units, so nothing depends on it).
  *
@@ -23,9 +23,21 @@ typedef bool (*motion_watch_listener_t)(bool moving);
 
 void motion_watch_set_listener(motion_watch_listener_t listener);
 
-/** Safe from any thread, including Bluetooth callbacks. */
-void motion_watch_start(void);
-void motion_watch_stop(void);
+enum motion_watch_user {
+    MOTION_WATCH_PHONE = 1 << 0,
+    MOTION_WATCH_CHARGE_HOLD = 1 << 1,
+};
+
+/** Safe from any thread, including Bluetooth callbacks. The accelerometer stops when
+ *  the last user does. The first user starts a clean window; a second one shares it. */
+void motion_watch_start(enum motion_watch_user user);
+void motion_watch_stop(enum motion_watch_user user);
+
+/** Forget the movement seen so far. Does nothing unless the watch is on. */
+void motion_watch_restart_window(void);
+
+/** False while the accelerometer can't be read. */
+bool motion_watch_is_working(void);
 
 /** Power-off only: the accelerometer is in power-down on return and the watch
  *  cannot start again. Not for Bluetooth callbacks; it does I2C. */

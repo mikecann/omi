@@ -187,11 +187,20 @@ additional diagnostics characteristic.
 
 Motion `17` (earshot-cv1 only, 3.0.29-earshot) uses feature bit 12: one byte, read and
 notify, 1 while the pendant is being worn or carried and 0 while still. Subscribing turns
-the motion watch on; unsubscribe, disconnect and power-off turn it off, and the
+the motion watch on; unsubscribe, disconnect and power-off turn it off (unless the
+charge hold below still needs it), and the
 accelerometer is in power-down whenever it is off. While on, the accelerometer alone
 runs at 12.5 Hz in low-power mode and is read once a second: moving needs movement in 3
 of the last 8 seconds, still needs 8 quiet seconds. It is not the legacy raw
 accelerometer service (bit 1). See `src/motion_watch.h`.
+
+Charge hold `18` (earshot-cv1 only, 3.0.30-earshot) uses feature bit 13: one byte, read and
+write. The pendant pauses capture by itself after 3 s of charging, phone or no phone, keeps
+it paused when the battery is full, and starts again when it is moved or tapped. Reads: 0 not
+holding, 1 holding while charging, 2 holding after the charge ended, 3 told to record on this
+charge. Writing 0 ends the hold ("record now"); any other value is refused. The mute in `15`
+is separate: neither changes the other, and capture needs both off. See
+`src/lib/core/charge_hold_fsm.h`.
 
 Power control byte 0 resumes capture, 1 queues orderly power-off, and 2 pauses
 through the persistent mute owner used by `15`. Disconnect and hardware AAD wake
